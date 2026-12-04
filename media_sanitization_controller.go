@@ -11,8 +11,6 @@ import (
 	"sync"
 )
 
-var errNotImplemented = errors.New("not implemented")
-
 // Sentinel errors reported by the sanitization controller.
 var (
 	ErrInvalidAsset       = errors.New("invalid asset tag")
@@ -158,62 +156,371 @@ func (c *MediaSanitizationController) Config() SanitizeConfig {
 
 // RegisterDevice adds one storage device in registered state.
 func (c *MediaSanitizationController) RegisterDevice(spec DeviceSpec) (DeviceState, error) {
-	return DeviceState{}, errNotImplemented
+	tag := strings.TrimSpace(spec.AssetTag)
+	if tag == "" {
+		return DeviceState{}, ErrInvalidAsset
+	}
+	if !validMedia(spec.Media) {
+		return DeviceState{}, ErrInvalidMedia
+	}
+	if !validClass(spec.Class) {
+		return DeviceState{}, ErrInvalidClass
+	}
+	if spec.SizeGB <= 0 {
+		return DeviceState{}, ErrInvalidSize
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.tombstones[tag] {
+		return DeviceState{}, ErrAssetRetired
+	}
+	if _, ok := c.devices[tag]; ok {
+		return DeviceState{}, ErrAssetExists
+	}
+	if len(c.devices) >= c.cfg.MaxDevices {
+		return DeviceState{}, ErrAssetLimit
+	}
+
+	record := &deviceRecord{
+		tag:    tag,
+		media:  spec.Media,
+		class:  spec.Class,
+		sizeGB: spec.SizeGB,
+		state:  StateRegistered,
+	}
+	c.devices[tag] = record
+	if err := c.appendEventLocked(tag, "register", "", StateRegistered, ""); err != nil {
+		delete(c.devices, tag)
+		return DeviceState{}, err
+	}
+	return record.view(), nil
 }
 
 // PlanSanitization assigns a method that is adequate for the class and media.
 func (c *MediaSanitizationController) PlanSanitization(tag string, method string) (DeviceState, error) {
-	return DeviceState{}, errNotImplemented
+	if !validMethod(method) {
+		return DeviceState{}, ErrInvalidMethod
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	record, err := c.deviceLocked(tag)
+	if err != nil {
+		return DeviceState{}, err
+	}
+	if record.state != StateRegistered && record.state != StateFailed {
+		return DeviceState{}, ErrInvalidState
+	}
+	if !methodAdequate(record.media, record.class, method) {
+		return DeviceState{}, ErrMethodInsufficient
+	}
+	if record.state == StateFailed && methodRank(method) < methodRank(record.method) {
+		return DeviceState{}, ErrMethodDowngrade
+	}
+
+	from := record.state
+	previousMethod := record.method
+	previousOperator := record.operator
+	previousWitness := record.witness
+	record.state = StatePlanned
+	record.method = method
+	record.operator = ""
+	record.witness = ""
+	if err := c.appendEventLocked(record.tag, "plan", from, StatePlanned, method); err != nil {
+		record.state = from
+		record.method = previousMethod
+		record.operator = previousOperator
+		record.witness = previousWitness
+		return DeviceState{}, err
+	}
+	return record.view(), nil
 }
 
 // ApplySanitization records the operator and moves a planned device to sanitized.
 func (c *MediaSanitizationController) ApplySanitization(tag, operator string) (DeviceState, error) {
-	return DeviceState{}, errNotImplemented
+	if strings.TrimSpace(operator) == "" {
+		return DeviceState{}, ErrInvalidOperator
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	record, err := c.deviceLocked(tag)
+	if err != nil {
+		return DeviceState{}, err
+	}
+	if record.state != StatePlanned {
+		return DeviceState{}, ErrInvalidState
+	}
+
+	from := record.state
+	record.state = StateSanitized
+	record.operator = operator
+	if err := c.appendEventLocked(record.tag, "apply", from, StateSanitized, operator); err != nil {
+		record.state = from
+		record.operator = ""
+		return DeviceState{}, err
+	}
+	return record.view(), nil
 }
 
 // RecordVerification consumes one verification attempt and its sample result.
 func (c *MediaSanitizationController) RecordVerification(tag string, sample SampleResult) (DeviceState, error) {
-	return DeviceState{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	record, err := c.deviceLocked(tag)
+	if err != nil {
+		return DeviceState{}, err
+	}
+	if record.state != StateSanitized {
+		return DeviceState{}, ErrInvalidState
+	}
+	if record.attempts >= c.cfg.MaxVerifyAttempts {
+		return DeviceState{}, ErrSampleBudget
+	}
+
+	if record.method == MethodDestroy {
+		if strings.TrimSpace(sample.Witness) == "" {
+			return DeviceState{}, ErrInvalidWitness
+		}
+	} else if sample.BlocksRead < 1 || sample.BlocksRead > c.cfg.MaxSampleBlocks {
+		return DeviceState{}, ErrSampleBudget
+	}
+
+	previousAttempts := record.attempts
+	previousSampleBlocks := record.sampleBlocks
+	previousWitness := record.witness
+	record.attempts++
+	record.sampleBlocks = sample.BlocksRead
+
+	from := record.state
+	if sample.Residual {
+		record.state = StateFailed
+		if err := c.appendEventLocked(record.tag, "verify", from, StateFailed, "residual"); err != nil {
+			record.state = from
+			record.attempts = previousAttempts
+			record.sampleBlocks = previousSampleBlocks
+			return DeviceState{}, err
+		}
+		return record.view(), ErrResidualData
+	}
+
+	record.state = StateVerified
+	record.witness = strings.TrimSpace(sample.Witness)
+	if err := c.appendEventLocked(record.tag, "verify", from, StateVerified, ""); err != nil {
+		record.state = from
+		record.attempts = previousAttempts
+		record.sampleBlocks = previousSampleBlocks
+		record.witness = previousWitness
+		return DeviceState{}, err
+	}
+	return record.view(), nil
 }
 
 // FailSanitization moves a planned or sanitized device to failed.
 func (c *MediaSanitizationController) FailSanitization(tag, reason string) (DeviceState, error) {
-	return DeviceState{}, errNotImplemented
+	if strings.TrimSpace(reason) == "" {
+		return DeviceState{}, ErrInvalidReason
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	record, err := c.deviceLocked(tag)
+	if err != nil {
+		return DeviceState{}, err
+	}
+	if record.state != StatePlanned && record.state != StateSanitized {
+		return DeviceState{}, ErrInvalidState
+	}
+
+	from := record.state
+	record.state = StateFailed
+	if err := c.appendEventLocked(record.tag, "fail", from, StateFailed, reason); err != nil {
+		record.state = from
+		return DeviceState{}, err
+	}
+	return record.view(), nil
 }
 
 // ReleaseDevice retires a verified device to its destination.
 func (c *MediaSanitizationController) ReleaseDevice(tag, destination string) (DeviceState, error) {
-	return DeviceState{}, errNotImplemented
+	if strings.TrimSpace(destination) == "" {
+		return DeviceState{}, ErrInvalidState
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	record, err := c.deviceLocked(tag)
+	if err != nil {
+		return DeviceState{}, err
+	}
+	if record.state != StateVerified {
+		return DeviceState{}, ErrInvalidState
+	}
+
+	target := StateReleased
+	if record.method == MethodDestroy {
+		target = StateDestroyed
+	}
+
+	from := record.state
+	record.state = target
+	if err := c.appendEventLocked(record.tag, "release", from, target, destination); err != nil {
+		record.state = from
+		return DeviceState{}, err
+	}
+
+	view := record.view()
+	delete(c.devices, record.tag)
+	c.tombstones[record.tag] = true
+	return view, nil
 }
 
 // Device returns one device state.
 func (c *MediaSanitizationController) Device(tag string) (DeviceState, bool) {
-	return DeviceState{}, false
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	record, ok := c.devices[strings.TrimSpace(tag)]
+	if !ok {
+		return DeviceState{}, false
+	}
+	return record.view(), true
 }
 
 // DeviceCount returns the number of live devices.
 func (c *MediaSanitizationController) DeviceCount() int {
-	return 0
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.devices)
 }
 
 // Events returns a copy of the audit chain.
 func (c *MediaSanitizationController) Events() []AuditEvent {
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	events := make([]AuditEvent, len(c.events))
+	copy(events, c.events)
+	return events
 }
 
 // VerifyAudit recomputes the audit chain and returns its length.
 func (c *MediaSanitizationController) VerifyAudit() (int, error) {
-	return 0, errNotImplemented
+	c.mu.Lock()
+	events := make([]AuditEvent, len(c.events))
+	copy(events, c.events)
+	c.mu.Unlock()
+
+	if err := verifyAuditChain(events); err != nil {
+		return 0, err
+	}
+	return len(events), nil
 }
 
 // Snapshot exports devices, tombstones and the audit chain.
 func (c *MediaSanitizationController) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return marshalSanitizeSnapshot(c)
 }
 
 // Restore replaces the whole controller state from a snapshot.
 func (c *MediaSanitizationController) Restore(data []byte) error {
-	return errNotImplemented
+	if len(data) == 0 {
+		return ErrBadSnapshot
+	}
+
+	var snap sanitizeSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return ErrBadSnapshot
+	}
+
+	devices := make(map[string]*deviceRecord, len(snap.Devices))
+	tombstones := make(map[string]bool, len(snap.Tombstones))
+
+	for _, state := range snap.Devices {
+		tag := strings.TrimSpace(state.AssetTag)
+		if tag == "" || tag != state.AssetTag {
+			return ErrBadSnapshot
+		}
+		if !validMedia(state.Media) || !validClass(state.Class) || state.SizeGB <= 0 {
+			return ErrBadSnapshot
+		}
+		switch state.State {
+		case StateRegistered, StatePlanned, StateSanitized, StateVerified, StateFailed:
+		default:
+			return ErrBadSnapshot
+		}
+		if state.Attempts < 0 || state.SampleBlocks < 0 {
+			return ErrBadSnapshot
+		}
+		switch state.State {
+		case StateRegistered:
+			if state.Method != "" || state.Operator != "" {
+				return ErrBadSnapshot
+			}
+		case StatePlanned, StateSanitized, StateVerified, StateFailed:
+			if !validMethod(state.Method) {
+				return ErrBadSnapshot
+			}
+		}
+		if _, exists := devices[tag]; exists {
+			return ErrBadSnapshot
+		}
+		devices[tag] = &deviceRecord{
+			tag:          tag,
+			media:        state.Media,
+			class:        state.Class,
+			sizeGB:       state.SizeGB,
+			state:        state.State,
+			method:       state.Method,
+			operator:     state.Operator,
+			attempts:     state.Attempts,
+			sampleBlocks: state.SampleBlocks,
+			witness:      state.Witness,
+		}
+	}
+
+	for _, tag := range snap.Tombstones {
+		trimmed := strings.TrimSpace(tag)
+		if trimmed == "" || trimmed != tag {
+			return ErrBadSnapshot
+		}
+		if _, exists := devices[trimmed]; exists {
+			return ErrBadSnapshot
+		}
+		tombstones[trimmed] = true
+	}
+
+	if len(snap.Events) > c.cfg.MaxAuditEvents {
+		return ErrBadSnapshot
+	}
+	if err := verifyAuditChain(snap.Events); err != nil {
+		return ErrBadSnapshot
+	}
+	lastHash := ""
+	if len(snap.Events) > 0 {
+		lastHash = snap.Events[len(snap.Events)-1].Hash
+	}
+	if snap.LastHash != lastHash {
+		return ErrBadSnapshot
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.devices = devices
+	c.tombstones = tombstones
+	c.events = snap.Events
+	c.lastHash = snap.LastHash
+	return nil
 }
 
 func validMedia(media string) bool {
