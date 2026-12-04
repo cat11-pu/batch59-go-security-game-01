@@ -2,10 +2,9 @@ package task
 
 import (
 	"errors"
+	"strings"
 	"sync"
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 // Sentinel errors reported by the early data guard.
 var (
@@ -28,6 +27,19 @@ const (
 	CredentialAccepted = "accepted"
 	CredentialRejected = "rejected"
 	CredentialExpired  = "expired"
+)
+
+const (
+	minAllowedBudget       = 1
+	maxAllowedBudget       = 4194304
+	minAllowedAge    int64 = 1
+	maxAllowedAge    int64 = 600
+
+	minCredentialIDLength = 8
+	maxCredentialIDLength = 128
+
+	retentionWindow int64 = 3600
+	snapshotVersion       = 1
 )
 
 // CredentialInfo describes one registered credential.
@@ -97,8 +109,31 @@ type EarlyDataCredentialGuard struct {
 	stats         GuardStats
 }
 
+func validBudget(budget int) bool {
+	return budget >= minAllowedBudget && budget <= maxAllowedBudget
+}
+
+func validMaxAge(maxAge int64) bool {
+	return maxAge >= minAllowedAge && maxAge <= maxAllowedAge
+}
+
+func validCredentialID(credentialID string) bool {
+	if len(credentialID) < minCredentialIDLength || len(credentialID) > maxCredentialIDLength {
+		return false
+	}
+	for i := 0; i < len(credentialID); i++ {
+		if credentialID[i] < 0x21 || credentialID[i] > 0x7E {
+			return false
+		}
+	}
+	return true
+}
+
 // NewEarlyDataCredentialGuard builds an empty guard with global limits.
 func NewEarlyDataCredentialGuard(defaultBudget int, maxAge int64) (*EarlyDataCredentialGuard, error) {
+	if !validBudget(defaultBudget) || !validMaxAge(maxAge) {
+		return nil, ErrInvalidConfig
+	}
 	return &EarlyDataCredentialGuard{
 		defaultBudget: defaultBudget,
 		maxAge:        maxAge,
@@ -108,50 +143,225 @@ func NewEarlyDataCredentialGuard(defaultBudget int, maxAge int64) (*EarlyDataCre
 
 // IssueCredential registers one resumption credential and its byte budget.
 func (g *EarlyDataCredentialGuard) IssueCredential(credentialID string, issuedAt int64, byteBudget int) (CredentialInfo, error) {
-	return CredentialInfo{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !validCredentialID(credentialID) || issuedAt < 0 || !validBudget(byteBudget) || byteBudget > g.defaultBudget {
+		return CredentialInfo{}, ErrInvalidCredential
+	}
+	if _, exists := g.credentials[credentialID]; exists {
+		return CredentialInfo{}, ErrCredentialExists
+	}
+
+	record := &CredentialRecord{
+		CredentialID: credentialID,
+		IssuedAt:     issuedAt,
+		ByteBudget:   byteBudget,
+		State:        CredentialIssued,
+	}
+	g.credentials[credentialID] = record
+	g.stats.Issued++
+
+	return CredentialInfo{
+		CredentialID: credentialID,
+		IssuedAt:     issuedAt,
+		ExpiresAt:    issuedAt + g.maxAge,
+		ByteBudget:   byteBudget,
+		Remaining:    byteBudget,
+		Status:       CredentialIssued,
+	}, nil
 }
 
 // AcceptEarlyData admits early data once for one credential.
 func (g *EarlyDataCredentialGuard) AcceptEarlyData(credentialID string, now int64, bytes int) (Acceptance, error) {
-	return Acceptance{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	record, ok := g.credentials[credentialID]
+	if !ok {
+		return Acceptance{}, ErrUnknownCredential
+	}
+
+	switch record.State {
+	case CredentialAccepted:
+		g.stats.Replays++
+		return Acceptance{}, ErrCredentialReplayed
+	case CredentialRejected:
+		return Acceptance{}, ErrCredentialRejected
+	case CredentialExpired:
+		return Acceptance{}, ErrCredentialExpired
+	}
+
+	if now < record.IssuedAt {
+		return Acceptance{}, ErrClockSkew
+	}
+
+	expiresAt := record.IssuedAt + g.maxAge
+	if now >= expiresAt {
+		record.State = CredentialExpired
+		g.stats.Expired++
+		return Acceptance{}, ErrCredentialExpired
+	}
+
+	if bytes <= 0 {
+		return Acceptance{}, ErrInvalidCredential
+	}
+
+	remaining := record.ByteBudget - record.UsedBytes
+	if bytes > remaining {
+		record.State = CredentialRejected
+		record.RejectReason = "early data exceeds remaining byte budget"
+		g.stats.BudgetRejects++
+		return Acceptance{}, ErrBudgetExceeded
+	}
+
+	record.UsedBytes += bytes
+	record.State = CredentialAccepted
+	record.AcceptedAt = now
+	g.stats.Accepted++
+
+	return Acceptance{
+		CredentialID:  credentialID,
+		AcceptedBytes: bytes,
+		Remaining:     record.ByteBudget - record.UsedBytes,
+		AcceptedAt:    now,
+	}, nil
 }
 
 // RejectEarlyData marks one credential as rejected by policy.
 func (g *EarlyDataCredentialGuard) RejectEarlyData(credentialID string, now int64, reason string) error {
-	return errNotImplemented
+	if strings.TrimSpace(reason) == "" {
+		return ErrInvalidCredential
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	record, ok := g.credentials[credentialID]
+	if !ok {
+		return ErrUnknownCredential
+	}
+
+	switch record.State {
+	case CredentialAccepted:
+		return ErrCredentialAccepted
+	case CredentialRejected:
+		return ErrCredentialRejected
+	}
+
+	record.State = CredentialRejected
+	record.RejectReason = reason
+	g.stats.Rejected++
+	return nil
 }
 
 // CredentialStatus returns one credential's state at a logical time.
 func (g *EarlyDataCredentialGuard) CredentialStatus(credentialID string, now int64) (Status, bool) {
-	return Status{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	record, ok := g.credentials[credentialID]
+	if !ok {
+		return Status{}, false
+	}
+
+	state := record.State
+	if state == CredentialIssued && now >= record.IssuedAt+g.maxAge {
+		state = CredentialExpired
+	}
+
+	return Status{
+		CredentialID: record.CredentialID,
+		IssuedAt:     record.IssuedAt,
+		ExpiresAt:    record.IssuedAt + g.maxAge,
+		Remaining:    record.ByteBudget - record.UsedBytes,
+		State:        state,
+		AcceptedAt:   record.AcceptedAt,
+	}, true
 }
 
 // SetMaxAge changes the maximum credential age.
 func (g *EarlyDataCredentialGuard) SetMaxAge(maxAge int64) error {
-	return errNotImplemented
+	if !validMaxAge(maxAge) {
+		return ErrInvalidConfig
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.maxAge = maxAge
+	return nil
 }
 
 // SetDefaultBudget changes the budget applied to future credentials.
 func (g *EarlyDataCredentialGuard) SetDefaultBudget(n int) error {
-	return errNotImplemented
+	if !validBudget(n) {
+		return ErrInvalidConfig
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.defaultBudget = n
+	return nil
 }
 
 // Prune removes credential records past retention.
 func (g *EarlyDataCredentialGuard) Prune(now int64) int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	retentionLimit := g.maxAge + retentionWindow
+	removed := 0
+	for credentialID, record := range g.credentials {
+		if now-record.IssuedAt > retentionLimit {
+			delete(g.credentials, credentialID)
+			removed++
+		}
+	}
+	return removed
 }
 
 // Snapshot captures all credential records and limits.
 func (g *EarlyDataCredentialGuard) Snapshot() (GuardSnapshot, error) {
-	return GuardSnapshot{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	credentials := make(map[string]CredentialRecord, len(g.credentials))
+	for credentialID, record := range g.credentials {
+		credentials[credentialID] = *record
+	}
+
+	return GuardSnapshot{
+		Version:       snapshotVersion,
+		DefaultBudget: g.defaultBudget,
+		MaxAge:        g.maxAge,
+		Credentials:   credentials,
+		Stats:         g.stats,
+	}, nil
 }
 
 // Restore replaces all credential records and limits from a snapshot.
 func (g *EarlyDataCredentialGuard) Restore(s GuardSnapshot) error {
-	return errNotImplemented
+	if s.Version != snapshotVersion {
+		return ErrSnapshotVersion
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	credentials := make(map[string]*CredentialRecord, len(s.Credentials))
+	for credentialID, record := range s.Credentials {
+		copied := record
+		credentials[credentialID] = &copied
+	}
+
+	g.defaultBudget = s.DefaultBudget
+	g.maxAge = s.MaxAge
+	g.credentials = credentials
+	g.stats = s.Stats
+	return nil
 }
 
 // Stats reports guard counters.
 func (g *EarlyDataCredentialGuard) Stats() GuardStats {
-	return GuardStats{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stats
 }
