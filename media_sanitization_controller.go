@@ -1,0 +1,352 @@
+package task
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+)
+
+var errNotImplemented = errors.New("not implemented")
+
+// Sentinel errors reported by the sanitization controller.
+var (
+	ErrInvalidAsset       = errors.New("invalid asset tag")
+	ErrAssetExists        = errors.New("asset already registered")
+	ErrAssetLimit         = errors.New("asset limit reached")
+	ErrAssetRetired       = errors.New("asset tag is retired")
+	ErrAssetNotFound      = errors.New("asset not found")
+	ErrInvalidMedia       = errors.New("invalid media kind")
+	ErrInvalidClass       = errors.New("invalid data class")
+	ErrInvalidSize        = errors.New("invalid media size")
+	ErrInvalidMethod      = errors.New("invalid sanitization method")
+	ErrMethodInsufficient = errors.New("sanitization method insufficient")
+	ErrMethodDowngrade    = errors.New("sanitization method downgrade")
+	ErrInvalidState       = errors.New("asset in wrong state")
+	ErrInvalidOperator    = errors.New("invalid operator")
+	ErrInvalidReason      = errors.New("invalid failure reason")
+	ErrInvalidWitness     = errors.New("verification witness required")
+	ErrSampleBudget       = errors.New("verification sample budget exceeded")
+	ErrResidualData       = errors.New("residual data detected")
+	ErrAuditFull          = errors.New("audit event limit reached")
+	ErrAuditBroken        = errors.New("audit chain broken")
+	ErrBadSnapshot        = errors.New("malformed sanitization snapshot")
+)
+
+// Media kinds accepted by the controller.
+const (
+	MediaHDD  = "hdd"
+	MediaSSD  = "ssd"
+	MediaTape = "tape"
+)
+
+// Data classifications accepted by the controller.
+const (
+	ClassPublic   = "public"
+	ClassInternal = "internal"
+	ClassSecret   = "secret"
+)
+
+// Sanitization methods accepted by the controller.
+const (
+	MethodClear   = "clear"
+	MethodPurge   = "purge"
+	MethodDestroy = "destroy"
+)
+
+// Device states.
+const (
+	StateRegistered = "registered"
+	StatePlanned    = "planned"
+	StateSanitized  = "sanitized"
+	StateVerified   = "verified"
+	StateReleased   = "released"
+	StateDestroyed  = "destroyed"
+	StateFailed     = "failed"
+)
+
+// SanitizeConfig carries the controller limits.
+type SanitizeConfig struct {
+	MaxDevices        int
+	MaxVerifyAttempts int
+	MaxSampleBlocks   int
+	MaxAuditEvents    int
+}
+
+// DeviceSpec is the registration input for one storage device.
+type DeviceSpec struct {
+	AssetTag string
+	Media    string
+	Class    string
+	SizeGB   int
+}
+
+// DeviceState is the observable state of one device.
+type DeviceState struct {
+	AssetTag     string
+	Media        string
+	Class        string
+	SizeGB       int
+	State        string
+	Method       string
+	Operator     string
+	Attempts     int
+	SampleBlocks int
+	Witness      string
+}
+
+// SampleResult is one verification readback.
+type SampleResult struct {
+	Witness    string
+	BlocksRead int
+	Residual   bool
+}
+
+// AuditEvent is one link of the tamper-evident audit chain.
+type AuditEvent struct {
+	Seq      int
+	AssetTag string
+	Action   string
+	From     string
+	To       string
+	Detail   string
+	PrevHash string
+	Hash     string
+}
+
+type deviceRecord struct {
+	tag          string
+	media        string
+	class        string
+	sizeGB       int
+	state        string
+	method       string
+	operator     string
+	attempts     int
+	sampleBlocks int
+	witness      string
+}
+
+// MediaSanitizationController owns device sanitization state and its audit chain.
+type MediaSanitizationController struct {
+	cfg SanitizeConfig
+
+	mu         sync.Mutex
+	devices    map[string]*deviceRecord
+	tombstones map[string]bool
+	events     []AuditEvent
+	lastHash   string
+}
+
+// NewMediaSanitizationController builds an empty controller with the given limits.
+func NewMediaSanitizationController(cfg SanitizeConfig) *MediaSanitizationController {
+	return &MediaSanitizationController{
+		cfg:        cfg,
+		devices:    make(map[string]*deviceRecord),
+		tombstones: make(map[string]bool),
+	}
+}
+
+// Config returns the limits the controller was built with.
+func (c *MediaSanitizationController) Config() SanitizeConfig {
+	return c.cfg
+}
+
+// RegisterDevice adds one storage device in registered state.
+func (c *MediaSanitizationController) RegisterDevice(spec DeviceSpec) (DeviceState, error) {
+	return DeviceState{}, errNotImplemented
+}
+
+// PlanSanitization assigns a method that is adequate for the class and media.
+func (c *MediaSanitizationController) PlanSanitization(tag string, method string) (DeviceState, error) {
+	return DeviceState{}, errNotImplemented
+}
+
+// ApplySanitization records the operator and moves a planned device to sanitized.
+func (c *MediaSanitizationController) ApplySanitization(tag, operator string) (DeviceState, error) {
+	return DeviceState{}, errNotImplemented
+}
+
+// RecordVerification consumes one verification attempt and its sample result.
+func (c *MediaSanitizationController) RecordVerification(tag string, sample SampleResult) (DeviceState, error) {
+	return DeviceState{}, errNotImplemented
+}
+
+// FailSanitization moves a planned or sanitized device to failed.
+func (c *MediaSanitizationController) FailSanitization(tag, reason string) (DeviceState, error) {
+	return DeviceState{}, errNotImplemented
+}
+
+// ReleaseDevice retires a verified device to its destination.
+func (c *MediaSanitizationController) ReleaseDevice(tag, destination string) (DeviceState, error) {
+	return DeviceState{}, errNotImplemented
+}
+
+// Device returns one device state.
+func (c *MediaSanitizationController) Device(tag string) (DeviceState, bool) {
+	return DeviceState{}, false
+}
+
+// DeviceCount returns the number of live devices.
+func (c *MediaSanitizationController) DeviceCount() int {
+	return 0
+}
+
+// Events returns a copy of the audit chain.
+func (c *MediaSanitizationController) Events() []AuditEvent {
+	return nil
+}
+
+// VerifyAudit recomputes the audit chain and returns its length.
+func (c *MediaSanitizationController) VerifyAudit() (int, error) {
+	return 0, errNotImplemented
+}
+
+// Snapshot exports devices, tombstones and the audit chain.
+func (c *MediaSanitizationController) Snapshot() ([]byte, error) {
+	return nil, errNotImplemented
+}
+
+// Restore replaces the whole controller state from a snapshot.
+func (c *MediaSanitizationController) Restore(data []byte) error {
+	return errNotImplemented
+}
+
+func validMedia(media string) bool {
+	return media == MediaHDD || media == MediaSSD || media == MediaTape
+}
+
+func validClass(class string) bool {
+	return class == ClassPublic || class == ClassInternal || class == ClassSecret
+}
+
+func validMethod(method string) bool {
+	return method == MethodClear || method == MethodPurge || method == MethodDestroy
+}
+
+func methodRank(method string) int {
+	switch method {
+	case MethodClear:
+		return 1
+	case MethodPurge:
+		return 2
+	case MethodDestroy:
+		return 3
+	}
+	return 0
+}
+
+func methodAdequate(media, class, method string) bool {
+	if media == MediaTape {
+		return method == MethodDestroy
+	}
+	switch class {
+	case ClassPublic:
+		return validMethod(method)
+	case ClassInternal:
+		return method == MethodPurge || method == MethodDestroy
+	case ClassSecret:
+		return method == MethodDestroy
+	}
+	return false
+}
+
+func (c *MediaSanitizationController) deviceLocked(tag string) (*deviceRecord, error) {
+	if strings.TrimSpace(tag) == "" {
+		return nil, ErrInvalidAsset
+	}
+	d, ok := c.devices[tag]
+	if !ok {
+		if c.tombstones[tag] {
+			return nil, ErrAssetRetired
+		}
+		return nil, ErrAssetNotFound
+	}
+	return d, nil
+}
+
+func (d *deviceRecord) view() DeviceState {
+	return DeviceState{
+		AssetTag:     d.tag,
+		Media:        d.media,
+		Class:        d.class,
+		SizeGB:       d.sizeGB,
+		State:        d.state,
+		Method:       d.method,
+		Operator:     d.operator,
+		Attempts:     d.attempts,
+		SampleBlocks: d.sampleBlocks,
+		Witness:      d.witness,
+	}
+}
+
+func auditHash(prev string, e AuditEvent) string {
+	raw := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s", prev, e.Seq, e.AssetTag, e.Action, e.From, e.To, e.Detail)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *MediaSanitizationController) appendEventLocked(tag, action, from, to, detail string) error {
+	if len(c.events) >= c.cfg.MaxAuditEvents {
+		return ErrAuditFull
+	}
+	e := AuditEvent{
+		Seq:      len(c.events) + 1,
+		AssetTag: tag,
+		Action:   action,
+		From:     from,
+		To:       to,
+		Detail:   detail,
+		PrevHash: c.lastHash,
+	}
+	e.Hash = auditHash(e.PrevHash, e)
+	c.events = append(c.events, e)
+	c.lastHash = e.Hash
+	return nil
+}
+
+func verifyAuditChain(events []AuditEvent) error {
+	prev := ""
+	for i, e := range events {
+		if e.Seq != i+1 || e.PrevHash != prev || e.Hash == "" {
+			return ErrAuditBroken
+		}
+		if auditHash(e.PrevHash, e) != e.Hash {
+			return ErrAuditBroken
+		}
+		prev = e.Hash
+	}
+	return nil
+}
+
+type sanitizeSnapshot struct {
+	Version    int           `json:"version"`
+	Devices    []DeviceState `json:"devices"`
+	Tombstones []string      `json:"tombstones"`
+	Events     []AuditEvent  `json:"events"`
+	LastHash   string        `json:"last_hash"`
+}
+
+func marshalSanitizeSnapshot(c *MediaSanitizationController) ([]byte, error) {
+	snap := sanitizeSnapshot{Version: 1, LastHash: c.lastHash}
+	tags := make([]string, 0, len(c.devices))
+	for tag := range c.devices {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	for _, tag := range tags {
+		snap.Devices = append(snap.Devices, c.devices[tag].view())
+	}
+	for tag := range c.tombstones {
+		snap.Tombstones = append(snap.Tombstones, tag)
+	}
+	sort.Strings(snap.Tombstones)
+	for _, e := range c.events {
+		snap.Events = append(snap.Events, e)
+	}
+	return json.Marshal(snap)
+}
