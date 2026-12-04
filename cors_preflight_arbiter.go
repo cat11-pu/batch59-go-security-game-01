@@ -3,6 +3,7 @@ package task
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"sort"
@@ -10,8 +11,6 @@ import (
 	"sync"
 	"time"
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 // Sentinel errors reported by the CORS auditor.
 var (
@@ -133,52 +132,501 @@ func (g *CorsPreflightArbiter) SetNow(now time.Time) {
 
 // SetPolicy installs a normalized policy and invalidates old preflights.
 func (g *CorsPreflightArbiter) SetPolicy(endpointID string, policy CorsPolicy) (PolicyRevision, error) {
-	return PolicyRevision{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if strings.TrimSpace(endpointID) == "" {
+		return PolicyRevision{}, ErrInvalidEndpoint
+	}
+	if _, exists := g.endpoints[endpointID]; !exists && len(g.endpoints) >= g.cfg.MaxEndpoints {
+		return PolicyRevision{}, ErrEndpointLimit
+	}
+
+	record, err := buildPolicyRecord(policy, g.cfg.MaxAgeCap)
+	if err != nil {
+		return PolicyRevision{}, err
+	}
+
+	ep, exists := g.endpoints[endpointID]
+	if !exists {
+		ep = &endpointRecord{endpointID: endpointID, grants: make(map[string]*grantRecord)}
+		g.endpoints[endpointID] = ep
+		record.revision = 1
+	} else {
+		record.revision = ep.policy.revision + 1
+	}
+	ep.policy = record
+	ep.grants = make(map[string]*grantRecord)
+
+	return record.revisionState(endpointID), nil
 }
 
 // PolicyOf returns the active policy of one endpoint.
 func (g *CorsPreflightArbiter) PolicyOf(endpointID string) (PolicyRevision, bool) {
-	return PolicyRevision{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ep, ok := g.endpoints[endpointID]
+	if !ok || ep.policy == nil {
+		return PolicyRevision{}, false
+	}
+	return ep.policy.revisionState(endpointID), true
 }
 
 // Preflight evaluates a preflight request and caches its grant.
 func (g *CorsPreflightArbiter) Preflight(endpointID, origin, method string, headers []string) (PreflightGrant, error) {
-	return PreflightGrant{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	ep, err := g.endpointLocked(endpointID)
+	if err != nil {
+		return PreflightGrant{}, err
+	}
+	policy := ep.policy
+
+	normMethod, err := normalizeMethod(method)
+	if err != nil {
+		return PreflightGrant{}, err
+	}
+	normHeaders, err := normalizeHeaders(headers)
+	if err != nil {
+		return PreflightGrant{}, err
+	}
+	normOrigin, err := normalizeOrigin(origin)
+	if err != nil {
+		return PreflightGrant{}, err
+	}
+	if _, err := policy.matchOrigin(normOrigin); err != nil {
+		return PreflightGrant{}, err
+	}
+	if !policy.methods[normMethod] {
+		return PreflightGrant{}, ErrMethodNotAllowed
+	}
+	for _, header := range normHeaders {
+		if !policy.headerAllowed(header) {
+			return PreflightGrant{}, ErrHeaderNotAllowed
+		}
+	}
+
+	expiresAt := g.nowLocked().Add(policy.maxAge)
+	key := originKey(normOrigin, normMethod)
+	if existing := ep.grants[key]; existing != nil {
+		existing.origin = normOrigin
+		existing.method = normMethod
+		existing.headers = headerSet(normHeaders)
+		existing.revision = policy.revision
+		existing.expiresAt = expiresAt
+	} else {
+		g.evictForCapLocked(ep)
+		ep.grants[key] = &grantRecord{
+			origin:    normOrigin,
+			method:    normMethod,
+			headers:   headerSet(normHeaders),
+			revision:  policy.revision,
+			expiresAt: expiresAt,
+		}
+	}
+
+	return PreflightGrant{
+		EndpointID: endpointID,
+		Origin:     normOrigin,
+		Method:     normMethod,
+		Headers:    append([]string(nil), normHeaders...),
+		Revision:   policy.revision,
+		ExpiresAt:  expiresAt,
+	}, nil
 }
 
 // CheckActual evaluates one actual cross-origin request.
 func (g *CorsPreflightArbiter) CheckActual(endpointID, origin, method string, headers []string, withCredentials bool) (ActualDecision, error) {
-	return ActualDecision{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	ep, err := g.endpointLocked(endpointID)
+	if err != nil {
+		return ActualDecision{}, err
+	}
+	policy := ep.policy
+
+	normMethod, err := normalizeMethod(method)
+	if err != nil {
+		return ActualDecision{}, err
+	}
+	normHeaders, err := normalizeHeaders(headers)
+	if err != nil {
+		return ActualDecision{}, err
+	}
+	normOrigin, err := normalizeOrigin(origin)
+	if err != nil {
+		return ActualDecision{}, err
+	}
+	allowOrigin, err := policy.matchOrigin(normOrigin)
+	if err != nil {
+		return ActualDecision{}, err
+	}
+	if withCredentials && !policy.credentials {
+		return ActualDecision{}, ErrCredentialsDenied
+	}
+
+	decision := ActualDecision{
+		EndpointID:       endpointID,
+		Origin:           normOrigin,
+		Method:           normMethod,
+		AllowOrigin:      allowOrigin,
+		AllowCredentials: policy.credentials,
+		Revision:         policy.revision,
+	}
+
+	if isSimpleActual(normMethod, normHeaders) {
+		return decision, nil
+	}
+
+	grant, ok := ep.grants[originKey(normOrigin, normMethod)]
+	if !ok || grant.revision != policy.revision || !grant.expiresAt.After(g.nowLocked()) {
+		return ActualDecision{}, ErrPreflightRequired
+	}
+	for _, header := range normHeaders {
+		if !grant.headers[header] {
+			return ActualDecision{}, ErrPreflightRequired
+		}
+	}
+
+	decision.CacheHit = true
+	decision.Revision = grant.revision
+	return decision, nil
 }
 
 // Invalidate drops every cached preflight of one endpoint.
 func (g *CorsPreflightArbiter) Invalidate(endpointID string) int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ep, ok := g.endpoints[endpointID]
+	if !ok {
+		return -1
+	}
+	removed := len(ep.grants)
+	ep.grants = make(map[string]*grantRecord)
+	return removed
 }
 
 // CacheSize returns the number of cached preflights of one endpoint.
 func (g *CorsPreflightArbiter) CacheSize(endpointID string) int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ep, ok := g.endpoints[endpointID]
+	if !ok {
+		return 0
+	}
+	return len(ep.grants)
 }
 
 // SweepExpired drops expired preflight grants and reports the count.
 func (g *CorsPreflightArbiter) SweepExpired() int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.nowLocked()
+	removed := 0
+	for _, ep := range g.endpoints {
+		for key, grant := range ep.grants {
+			if !grant.expiresAt.After(now) {
+				delete(ep.grants, key)
+				removed++
+			}
+		}
+	}
+	return removed
 }
 
 // EndpointCount returns the number of registered endpoints.
 func (g *CorsPreflightArbiter) EndpointCount() int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.endpoints)
 }
 
 // Snapshot exports policies, revisions and cached preflights.
 func (g *CorsPreflightArbiter) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return marshalCorsSnapshot(g)
 }
 
 // Restore replaces the whole auditor state from a snapshot.
 func (g *CorsPreflightArbiter) Restore(data []byte) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	var snapshot corsSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return fmt.Errorf("%w: %v", ErrBadSnapshot, err)
+	}
+
+	restored := make(map[string]*endpointRecord, len(snapshot.Endpoints))
+	for _, item := range snapshot.Endpoints {
+		if strings.TrimSpace(item.EndpointID) == "" {
+			return ErrBadSnapshot
+		}
+		if _, duplicate := restored[item.EndpointID]; duplicate {
+			return ErrBadSnapshot
+		}
+		policy, err := restorePolicyRecord(item)
+		if err != nil {
+			return err
+		}
+		grants := make(map[string]*grantRecord)
+		for _, itemGrant := range item.Grants {
+			if itemGrant.Revision < 1 || itemGrant.Revision > policy.revision {
+				return ErrBadSnapshot
+			}
+			origin, err := normalizeOrigin(itemGrant.Origin)
+			if err != nil || origin != itemGrant.Origin {
+				return ErrBadSnapshot
+			}
+			method, err := normalizeMethod(itemGrant.Method)
+			if err != nil || method != itemGrant.Method {
+				return ErrBadSnapshot
+			}
+			headers, err := normalizeHeaders(itemGrant.Headers)
+			if err != nil {
+				return ErrBadSnapshot
+			}
+			key := originKey(origin, method)
+			grants[key] = &grantRecord{
+				origin:    origin,
+				method:    method,
+				headers:   headerSet(headers),
+				revision:  itemGrant.Revision,
+				expiresAt: itemGrant.ExpiresAt,
+			}
+		}
+		restored[item.EndpointID] = &endpointRecord{
+			endpointID: item.EndpointID,
+			policy:     policy,
+			grants:     grants,
+		}
+	}
+
+	g.endpoints = restored
+	return nil
+}
+
+// nowLocked returns the controlled clock when one was installed, otherwise
+// the wall clock. Callers must hold g.mu.
+func (g *CorsPreflightArbiter) nowLocked() time.Time {
+	if g.now.IsZero() {
+		return time.Now()
+	}
+	return g.now
+}
+
+// buildPolicyRecord normalizes and validates one incoming policy without
+// touching arbiter state.
+func buildPolicyRecord(policy CorsPolicy, maxAgeCap time.Duration) (*policyRecord, error) {
+	if len(policy.AllowedOrigins) == 0 {
+		return nil, ErrInvalidPolicy
+	}
+	if len(policy.AllowedMethods) == 0 {
+		return nil, ErrInvalidPolicy
+	}
+	if policy.MaxAge <= 0 {
+		return nil, ErrInvalidPolicy
+	}
+
+	record := &policyRecord{
+		originSet:   make(map[string]bool),
+		methods:     make(map[string]bool),
+		headers:     make(map[string]bool),
+		credentials: policy.AllowCredentials,
+	}
+
+	seenOrigins := make(map[string]bool, len(policy.AllowedOrigins))
+	origins := make([]string, 0, len(policy.AllowedOrigins))
+	for _, raw := range policy.AllowedOrigins {
+		normalized := "*"
+		if raw != "*" {
+			norm, err := normalizeOrigin(raw)
+			if err != nil {
+				return nil, err
+			}
+			normalized = norm
+		}
+		if seenOrigins[normalized] {
+			continue
+		}
+		seenOrigins[normalized] = true
+		origins = append(origins, normalized)
+		if normalized == "*" {
+			record.wildcard = true
+		} else {
+			record.originSet[normalized] = true
+		}
+	}
+	if record.wildcard && len(origins) > 1 {
+		return nil, ErrInvalidPolicy
+	}
+	if record.wildcard && record.credentials {
+		return nil, ErrCredentialWildcard
+	}
+
+	for _, raw := range policy.AllowedMethods {
+		method, err := normalizeMethod(raw)
+		if err != nil {
+			return nil, err
+		}
+		record.methods[method] = true
+	}
+
+	headers, err := normalizeHeaders(policy.AllowedHeaders)
+	if err != nil {
+		return nil, err
+	}
+	for _, header := range headers {
+		if header == "*" {
+			record.headerAll = true
+			continue
+		}
+		record.headers[header] = true
+	}
+
+	maxAge := policy.MaxAge
+	if maxAgeCap > 0 && maxAge > maxAgeCap {
+		maxAge = maxAgeCap
+	}
+	record.maxAge = maxAge
+	sort.Strings(origins)
+	record.origins = origins
+	return record, nil
+}
+
+// restorePolicyRecord rebuilds a validated policy from snapshot data.
+func restorePolicyRecord(item snapshotEndpoint) (*policyRecord, error) {
+	if len(item.AllowedOrigins) == 0 || len(item.AllowedMethods) == 0 ||
+		item.MaxAgeNanos <= 0 || item.Revision < 1 {
+		return nil, ErrBadSnapshot
+	}
+
+	record := &policyRecord{
+		originSet:   make(map[string]bool),
+		methods:     make(map[string]bool),
+		headers:     make(map[string]bool),
+		credentials: item.AllowCredentials,
+		maxAge:      time.Duration(item.MaxAgeNanos),
+		revision:    item.Revision,
+	}
+
+	seenOrigins := make(map[string]bool, len(item.AllowedOrigins))
+	origins := make([]string, 0, len(item.AllowedOrigins))
+	for _, raw := range item.AllowedOrigins {
+		normalized := "*"
+		if raw != "*" {
+			norm, err := normalizeOrigin(raw)
+			if err != nil || norm != raw {
+				return nil, ErrBadSnapshot
+			}
+			normalized = norm
+		}
+		if seenOrigins[normalized] {
+			continue
+		}
+		seenOrigins[normalized] = true
+		origins = append(origins, normalized)
+		if normalized == "*" {
+			record.wildcard = true
+		} else {
+			record.originSet[normalized] = true
+		}
+	}
+	if record.wildcard && len(origins) > 1 {
+		return nil, ErrBadSnapshot
+	}
+	if record.wildcard && record.credentials {
+		return nil, ErrBadSnapshot
+	}
+	sort.Strings(origins)
+	record.origins = origins
+
+	for _, raw := range item.AllowedMethods {
+		method, err := normalizeMethod(raw)
+		if err != nil || method != raw {
+			return nil, ErrBadSnapshot
+		}
+		record.methods[method] = true
+	}
+
+	headers, err := normalizeHeaders(item.AllowedHeaders)
+	if err != nil {
+		return nil, ErrBadSnapshot
+	}
+	for _, header := range headers {
+		if header == "*" {
+			record.headerAll = true
+			continue
+		}
+		record.headers[header] = true
+	}
+	return record, nil
+}
+
+// headerAllowed reports whether a request header name is covered by the
+// policy. A wildcard header set covers ordinary headers but never
+// Authorization, which must be listed explicitly.
+func (p *policyRecord) headerAllowed(name string) bool {
+	if name == "authorization" {
+		return p.headers["authorization"]
+	}
+	return p.headerAll || p.headers[name]
+}
+
+// isSimpleActual classifies requests the browser sends without a
+// preflight: GET/HEAD and POST carrying only the CORS-safe headers.
+func isSimpleActual(method string, headers []string) bool {
+	switch method {
+	case "GET", "HEAD", "POST":
+	default:
+		return false
+	}
+	for _, header := range headers {
+		if !simpleHeaders[header] {
+			return false
+		}
+	}
+	return true
+}
+
+func headerSet(headers []string) map[string]bool {
+	set := make(map[string]bool, len(headers))
+	for _, header := range headers {
+		set[header] = true
+	}
+	return set
+}
+
+// evictForCapLocked makes room for a new cache key by dropping the grant
+// with the earliest absolute expiry until the endpoint stays within cap.
+// Callers must hold g.mu and must only call it for a brand-new key.
+func (g *CorsPreflightArbiter) evictForCapLocked(ep *endpointRecord) {
+	capacity := g.cfg.MaxCacheEntries
+	if capacity <= 0 {
+		return
+	}
+	for len(ep.grants) >= capacity {
+		key := earliestGrantKey(ep.grants)
+		delete(ep.grants, key)
+	}
+}
+
+func earliestGrantKey(grants map[string]*grantRecord) string {
+	earliestKey := ""
+	earliestExpiry := time.Time{}
+	first := true
+	for key, grant := range grants {
+		if first || grant.expiresAt.Before(earliestExpiry) ||
+			(grant.expiresAt.Equal(earliestExpiry) && key < earliestKey) {
+			earliestKey = key
+			earliestExpiry = grant.expiresAt
+			first = false
+		}
+	}
+	return earliestKey
 }
 
 var simpleHeaders = map[string]bool{
@@ -198,7 +646,8 @@ func normalizeOrigin(raw string) (string, error) {
 	if err != nil {
 		return "", ErrInvalidOrigin
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return "", ErrInvalidOrigin
 	}
 	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
@@ -208,21 +657,21 @@ func normalizeOrigin(raw string) (string, error) {
 		return "", ErrInvalidOrigin
 	}
 	host := strings.ToLower(u.Hostname())
-	host = strings.TrimSuffix(host, ".")
+	host = strings.TrimRight(host, ".")
 	if host == "" {
 		return "", ErrInvalidOrigin
 	}
 	port := u.Port()
-	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
 	}
 	if port != "" {
-		return u.Scheme + "://" + net.JoinHostPort(host, port), nil
+		return scheme + "://" + net.JoinHostPort(host, port), nil
 	}
 	if strings.Contains(host, ":") {
-		return u.Scheme + "://[" + host + "]", nil
+		return scheme + "://[" + host + "]", nil
 	}
-	return u.Scheme + "://" + host, nil
+	return scheme + "://" + host, nil
 }
 
 func normalizeMethod(raw string) (string, error) {
