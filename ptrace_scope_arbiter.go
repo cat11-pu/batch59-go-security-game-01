@@ -7,8 +7,6 @@ import (
 	"sync"
 )
 
-var errNotImplemented = errors.New("not implemented")
-
 // Sentinel errors reported by the tracing arbiter.
 var (
 	ErrInvalidPID      = errors.New("invalid process id")
@@ -116,62 +114,422 @@ func (g *PtraceScopeArbiter) Scope() int {
 
 // RegisterProcess adds one process with its parent and dumpable flag.
 func (g *PtraceScopeArbiter) RegisterProcess(spec ProcessSpec) (ProcessState, error) {
-	return ProcessState{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if spec.PID <= 0 {
+		return ProcessState{}, ErrInvalidPID
+	}
+	if spec.ParentPID == spec.PID {
+		return ProcessState{}, ErrSelfParent
+	}
+	if spec.ParentPID != 0 {
+		if _, ok := g.processes[spec.ParentPID]; !ok {
+			return ProcessState{}, ErrParentUnknown
+		}
+	}
+	if _, exists := g.processes[spec.PID]; exists {
+		return ProcessState{}, ErrProcessExists
+	}
+	if g.cfg.MaxProcesses > 0 && len(g.processes) >= g.cfg.MaxProcesses {
+		return ProcessState{}, ErrProcessLimit
+	}
+
+	g.generation++
+	rec := &procRecord{
+		pid:        spec.PID,
+		parentPID:  spec.ParentPID,
+		dumpable:   spec.Dumpable,
+		imageGen:   0,
+		generation: g.generation,
+	}
+	g.processes[spec.PID] = rec
+	return g.stateOf(rec), nil
 }
 
 // UnregisterProcess removes an idle process with no trace relationships.
 func (g *PtraceScopeArbiter) UnregisterProcess(pid int) (bool, error) {
-	return false, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if _, ok := g.processes[pid]; !ok {
+		return false, nil
+	}
+	if _, traced := g.tracedBy[pid]; traced {
+		return false, ErrTracedProcess
+	}
+	if len(g.tracees[pid]) > 0 {
+		return false, ErrHasTracees
+	}
+	for _, proc := range g.processes {
+		if proc.parentPID == pid {
+			return false, ErrHasChildren
+		}
+	}
+
+	delete(g.processes, pid)
+	delete(g.tracees, pid)
+	return true, nil
 }
 
 // SetDumpable changes the dumpable flag of one process.
 func (g *PtraceScopeArbiter) SetDumpable(pid int, dumpable bool) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	proc, err := g.processLocked(pid)
+	if err != nil {
+		return err
+	}
+	proc.dumpable = dumpable
+	return nil
 }
 
 // Attach authorizes one tracer against one tracee under the scope rules.
 func (g *PtraceScopeArbiter) Attach(tracerPID, traceePID int, privileged bool) (AttachResult, error) {
-	return AttachResult{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.cfg.Scope < 0 || g.cfg.Scope > 3 {
+		return AttachResult{}, ErrInvalidScope
+	}
+	if _, err := g.processLocked(tracerPID); err != nil {
+		return AttachResult{}, err
+	}
+	tracee, err := g.processLocked(traceePID)
+	if err != nil {
+		return AttachResult{}, err
+	}
+	if tracerPID == traceePID {
+		return AttachResult{}, ErrSelfTrace
+	}
+	if !tracee.dumpable {
+		return AttachResult{}, ErrNotDumpable
+	}
+
+	switch g.cfg.Scope {
+	case 0:
+		// Scope 0 permits any pair of registered, dumpable processes.
+	case 1:
+		// Scope 1 permits only an ancestor tracing one of its descendants.
+		if !g.isAncestorLocked(tracerPID, traceePID) {
+			return AttachResult{}, ErrScopeDenied
+		}
+	case 2:
+		// Scope 2 requires an administrative principal; dumpability was
+		// enforced above and is the second mandatory condition.
+		if !privileged {
+			return AttachResult{}, ErrScopeDenied
+		}
+	case 3:
+		// Scope 3 denies every attach.
+		return AttachResult{}, ErrScopeDenied
+	}
+
+	// Tracing an ancestor would close the parent lineage into a cycle.
+	if g.isAncestorLocked(traceePID, tracerPID) {
+		return AttachResult{}, ErrTraceCycle
+	}
+	// Adding tracer -> tracee must not close a cycle in the trace graph.
+	if g.traceReachesLocked(traceePID, tracerPID) {
+		return AttachResult{}, ErrTraceCycle
+	}
+
+	if current, ok := g.tracedBy[traceePID]; ok {
+		if current == tracerPID {
+			return AttachResult{
+				TracerPID:       tracerPID,
+				TraceePID:       traceePID,
+				Scope:           g.cfg.Scope,
+				ImageGeneration: tracee.imageGen,
+			}, nil
+		}
+		return AttachResult{}, ErrAlreadyTraced
+	}
+
+	if g.cfg.MaxTracee > 0 && len(g.tracees[tracerPID]) >= g.cfg.MaxTracee {
+		return AttachResult{}, ErrTraceLimit
+	}
+
+	g.tracedBy[traceePID] = tracerPID
+	if g.tracees[tracerPID] == nil {
+		g.tracees[tracerPID] = make(map[int]bool)
+	}
+	g.tracees[tracerPID][traceePID] = true
+
+	return AttachResult{
+		TracerPID:       tracerPID,
+		TraceePID:       traceePID,
+		Scope:           g.cfg.Scope,
+		ImageGeneration: tracee.imageGen,
+	}, nil
 }
 
 // Detach releases one tracing relationship.
 func (g *PtraceScopeArbiter) Detach(tracerPID, traceePID int) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if _, err := g.processLocked(traceePID); err != nil {
+		return err
+	}
+	if _, err := g.processLocked(tracerPID); err != nil {
+		return err
+	}
+	current, ok := g.tracedBy[traceePID]
+	if !ok {
+		return ErrNotAttached
+	}
+	if current != tracerPID {
+		return ErrNotTracer
+	}
+
+	delete(g.tracedBy, traceePID)
+	if set := g.tracees[tracerPID]; set != nil {
+		delete(set, traceePID)
+		if len(set) == 0 {
+			delete(g.tracees, tracerPID)
+		}
+	}
+	return nil
 }
 
 // Exec advances the image generation and drops any active tracing relationship.
 func (g *PtraceScopeArbiter) Exec(pid int, setuid bool) (ExecResult, error) {
-	return ExecResult{}, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	proc, err := g.processLocked(pid)
+	if err != nil {
+		return ExecResult{}, err
+	}
+
+	proc.imageGen++
+	if setuid {
+		proc.dumpable = false
+	}
+
+	result := ExecResult{
+		PID:             pid,
+		Dumpable:        proc.dumpable,
+		ImageGeneration: proc.imageGen,
+	}
+	if former, ok := g.tracedBy[pid]; ok {
+		result.Detached = true
+		result.FormerTracer = former
+		delete(g.tracedBy, pid)
+		if set := g.tracees[former]; set != nil {
+			delete(set, pid)
+			if len(set) == 0 {
+				delete(g.tracees, former)
+			}
+		}
+	}
+	return result, nil
 }
 
 // Process returns one process state.
 func (g *PtraceScopeArbiter) Process(pid int) (ProcessState, bool) {
-	return ProcessState{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	proc, ok := g.processes[pid]
+	if !ok {
+		return ProcessState{}, false
+	}
+	return g.stateOf(proc), true
 }
 
 // ProcessCount returns the number of registered processes.
 func (g *PtraceScopeArbiter) ProcessCount() int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.processes)
 }
 
 // TracerOf returns the current tracer of one process.
 func (g *PtraceScopeArbiter) TracerOf(pid int) (int, bool) {
-	return 0, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	tracer, ok := g.tracedBy[pid]
+	return tracer, ok
 }
 
 // Tracees returns the tracees of one tracer ordered by pid.
 func (g *PtraceScopeArbiter) Tracees(pid int) []int {
-	return nil
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	set := g.tracees[pid]
+	out := make([]int, 0, len(set))
+	for tracee := range set {
+		out = append(out, tracee)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // Snapshot exports the process table and active tracing relationships.
 func (g *PtraceScopeArbiter) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return marshalScopeSnapshot(g)
 }
 
 // Restore replaces the whole arbiter state from a snapshot.
 func (g *PtraceScopeArbiter) Restore(data []byte) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	var snap scopeSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return ErrBadSnapshot
+	}
+	if snap.Version != snapshotVersion {
+		return ErrBadSnapshot
+	}
+
+	procs := make(map[int]*procRecord, len(snap.Processes))
+	for _, sp := range snap.Processes {
+		if sp.PID <= 0 || sp.ParentPID < 0 {
+			return ErrBadSnapshot
+		}
+		if _, dup := procs[sp.PID]; dup {
+			return ErrBadSnapshot
+		}
+		if sp.ParentPID != 0 && sp.ParentPID == sp.PID {
+			return ErrBadSnapshot
+		}
+		procs[sp.PID] = &procRecord{
+			pid:        sp.PID,
+			parentPID:  sp.ParentPID,
+			dumpable:   sp.Dumpable,
+			imageGen:   sp.ImageGeneration,
+			generation: sp.Generation,
+		}
+	}
+	if g.cfg.MaxProcesses > 0 && len(procs) > g.cfg.MaxProcesses {
+		return ErrBadSnapshot
+	}
+
+	// Every parent reference must resolve and the parent forest must be
+	// acyclic.
+	for pid := range procs {
+		seen := make(map[int]bool)
+		cur := pid
+		for cur != 0 {
+			if seen[cur] {
+				return ErrBadSnapshot
+			}
+			seen[cur] = true
+			proc, ok := procs[cur]
+			if !ok {
+				return ErrBadSnapshot
+			}
+			cur = proc.parentPID
+		}
+	}
+
+	tracedBy := make(map[int]int, len(snap.Traces))
+	tracees := make(map[int]map[int]bool)
+	for _, tr := range snap.Traces {
+		if tr.Tracer <= 0 || tr.Tracee <= 0 || tr.Tracer == tr.Tracee {
+			return ErrBadSnapshot
+		}
+		if _, ok := procs[tr.Tracer]; !ok {
+			return ErrBadSnapshot
+		}
+		if _, ok := procs[tr.Tracee]; !ok {
+			return ErrBadSnapshot
+		}
+		if _, dup := tracedBy[tr.Tracee]; dup {
+			return ErrBadSnapshot
+		}
+		tracedBy[tr.Tracee] = tr.Tracer
+		if tracees[tr.Tracer] == nil {
+			tracees[tr.Tracer] = make(map[int]bool)
+		}
+		tracees[tr.Tracer][tr.Tracee] = true
+	}
+	if g.cfg.MaxTracee > 0 {
+		for _, set := range tracees {
+			if len(set) > g.cfg.MaxTracee {
+				return ErrBadSnapshot
+			}
+		}
+	}
+	if traceGraphHasCycle(tracees) {
+		return ErrBadSnapshot
+	}
+
+	newGeneration := snap.CurrentGeneration
+	for _, proc := range procs {
+		if proc.generation > newGeneration {
+			newGeneration = proc.generation
+		}
+	}
+
+	// All validation passed: swap the whole table atomically. Any failure
+	// above returns before this point and leaves the live state untouched.
+	g.processes = procs
+	g.tracedBy = tracedBy
+	g.tracees = tracees
+	g.generation = newGeneration
+	return nil
+}
+
+// traceReachesLocked reports whether following active trace edges from
+// start reaches target. Trace edges are stored tracer -> tracee.
+func (g *PtraceScopeArbiter) traceReachesLocked(start, target int) bool {
+	visited := make(map[int]bool)
+	stack := []int{start}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		for next := range g.tracees[cur] {
+			if next == target {
+				return true
+			}
+			if !visited[next] {
+				stack = append(stack, next)
+			}
+		}
+	}
+	return false
+}
+
+// traceGraphHasCycle reports whether the tracer -> tracee edge graph contains
+// a directed cycle.
+func traceGraphHasCycle(edges map[int]map[int]bool) bool {
+	const (
+		unvisited = iota
+		visiting
+		visited
+	)
+	color := make(map[int]int)
+	var visit func(int) bool
+	visit = func(node int) bool {
+		color[node] = visiting
+		for next := range edges[node] {
+			switch color[next] {
+			case visiting:
+				return true
+			case unvisited:
+				if visit(next) {
+					return true
+				}
+			}
+		}
+		color[node] = visited
+		return false
+	}
+	for node := range edges {
+		if color[node] == unvisited && visit(node) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *PtraceScopeArbiter) processLocked(pid int) (*procRecord, error) {
@@ -236,6 +594,8 @@ type snapshotProcess struct {
 	ImageGeneration int    `json:"image_generation"`
 	Generation      uint64 `json:"generation"`
 }
+
+const snapshotVersion = 1
 
 type snapshotTrace struct {
 	Tracer int `json:"tracer"`
